@@ -820,3 +820,562 @@ class TestMultipleDagArgsCLI:
         assert "No BlueprintDagArgs template" in result.output
         assert "mission_dag_args" in result.output
         assert "sandbox_dag_args" in result.output
+
+
+class TestCLIJsonOutput:
+    """Test --json and --output-format=json across CLI commands."""
+
+    def test_list_json_empty(self, tmp_path):
+        runner = CliRunner()
+        result = runner.invoke(
+            cli, ["list", "--template-dir", str(tmp_path), "--no-entry-points", "--json"]
+        )
+        assert result.exit_code == 0
+        assert "\x1b[" not in result.output
+        data = json.loads(result.output)
+        assert data == {"blueprints": [], "dag_args": []}
+
+    def test_list_output_format_json_with_blueprints_and_dag_args(self, tmp_path):
+        template_dir = _write_nested_dag_args(tmp_path)
+        (template_dir / "versioned.py").write_text("""
+from pydantic import BaseModel
+from blueprint.core import Blueprint
+
+class FooConfig(BaseModel):
+    x: int = 1
+
+class Foo(Blueprint[FooConfig]):
+    '''Foo v1.'''
+    def render(self, config):
+        pass
+
+class FooV2Config(BaseModel):
+    y: str = "hi"
+
+class FooV2(Blueprint[FooV2Config]):
+    '''Foo v2.'''
+    def render(self, config):
+        pass
+""")
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "list",
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--output-format",
+                "json",
+            ],
+        )
+        assert result.exit_code == 0
+        assert "\x1b[" not in result.output
+        data = json.loads(result.output)
+
+        blueprints_by_name = {bp["name"]: bp for bp in data["blueprints"]}
+        assert "foo" in blueprints_by_name
+        assert blueprints_by_name["foo"]["versions"] == [1, 2]
+        assert blueprints_by_name["foo"]["latest_version"] == 2
+        assert blueprints_by_name["foo"]["class"] == "FooV2"
+        assert blueprints_by_name["foo"]["location"] == "versioned.py"
+        assert blueprints_by_name["foo"]["locations"] == {"1": "versioned.py", "2": "versioned.py"}
+
+        dag_args_by_name = {d["name"]: d for d in data["dag_args"]}
+        assert set(dag_args_by_name) == {"mission_dag_args", "sandbox_dag_args"}
+        assert dag_args_by_name["mission_dag_args"]["is_default"] is True
+        assert dag_args_by_name["mission_dag_args"]["is_fallback"] is True
+        assert dag_args_by_name["mission_dag_args"]["directory"] == "mission"
+        assert dag_args_by_name["sandbox_dag_args"]["is_default"] is False
+
+    def test_list_json_discovery_error(self, tmp_path):
+        template_dir = tmp_path / "dags"
+        write_dag_args(template_dir / "a", "ADagArgs", default=True)
+        write_dag_args(template_dir / "b", "BDagArgs", default=True)
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            ["list", "--template-dir", str(template_dir), "--no-entry-points", "--json"],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert "default=True" in data["error"]
+        assert data["error_type"] == "MultipleDefaultDagArgsError"
+
+    def test_describe_json(self, tmp_path):
+        template_dir = tmp_path / "dags"
+        template_dir.mkdir()
+        (template_dir / "bp.py").write_text("""
+from pydantic import BaseModel, Field
+from blueprint.core import Blueprint
+
+class DetailConfig(BaseModel):
+    name: str = Field(description="The name")
+    count: int = Field(default=5, description="Count value")
+
+class Detail(Blueprint[DetailConfig]):
+    '''A detailed blueprint for testing.'''
+    def render(self, config):
+        pass
+""")
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli, ["describe", "detail", "--template-dir", str(template_dir), "--json"]
+        )
+        assert result.exit_code == 0
+        assert "\x1b[" not in result.output
+        data = json.loads(result.output)
+        assert data["name"] == "detail"
+        assert data["class"] == "Detail"
+        assert data["version"] == 1
+        assert data["versions"] == [1]
+        assert data["location"] == "bp.py"
+        assert data["parameters"]["name"]["required"] is True
+        assert data["parameters"]["count"]["default"] == 5
+        assert data["example"]["my_step"]["blueprint"] == "detail"
+        assert data["example"]["my_step"]["count"] == 5
+        assert "schema" in data
+
+    def test_describe_json_specific_version(self, tmp_path):
+        template_dir = tmp_path / "dags"
+        template_dir.mkdir()
+        (template_dir / "bp.py").write_text("""
+from pydantic import BaseModel
+from blueprint.core import Blueprint
+
+class FooConfig(BaseModel):
+    x: int = 1
+
+class Foo(Blueprint[FooConfig]):
+    '''Foo v1.'''
+    def render(self, config):
+        pass
+
+class FooV2Config(BaseModel):
+    y: str
+
+class FooV2(Blueprint[FooV2Config]):
+    '''Foo v2.'''
+    def render(self, config):
+        pass
+""")
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "describe",
+                "foo",
+                "-v",
+                "1",
+                "--template-dir",
+                str(template_dir),
+                "--output-format=json",
+            ],
+        )
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["version"] == 1
+        assert data["versions"] == [1, 2]
+        assert data["example"]["my_step"]["version"] == 1
+        assert "x" in data["parameters"]
+        assert "y" not in data["parameters"]
+
+    def test_describe_json_nonexistent(self, tmp_path):
+        template_dir = tmp_path / "empty"
+        template_dir.mkdir()
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "describe",
+                "nonexistent",
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert "nonexistent" in data["error"]
+        assert data["error_type"] == "BlueprintNotFoundError"
+
+    def test_lint_json_no_files(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        runner = CliRunner()
+        result = runner.invoke(cli, ["lint", "--json"])
+        assert result.exit_code == 0
+        assert json.loads(result.output) == {
+            "valid": True,
+            "results": [],
+            "duplicate_dag_ids": {},
+        }
+
+    def test_lint_json_valid_and_invalid(self, tmp_path):
+        template_dir = _write_nested_dag_args(tmp_path)
+        good_yaml = write_dag_yaml(template_dir / "sandbox", "good", top_level="telescope: keck\n")
+        bad_yaml = write_dag_yaml(template_dir / "mission", "bad", top_level="telescope: keck\n")
+
+        runner = CliRunner()
+        ok = runner.invoke(
+            cli,
+            [
+                "lint",
+                str(good_yaml),
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--json",
+            ],
+        )
+        assert ok.exit_code == 0
+        ok_data = json.loads(ok.output)
+        assert ok_data["valid"] is True
+        assert ok_data["duplicate_dag_ids"] == {}
+        assert ok_data["results"] == [
+            {
+                "file": str(good_yaml),
+                "profile": None,
+                "status": "pass",
+                "dag_id": "good",
+                "dag_args": "sandbox_dag_args",
+            }
+        ]
+
+        bad = runner.invoke(
+            cli,
+            [
+                "lint",
+                str(bad_yaml),
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--output-format",
+                "json",
+            ],
+        )
+        assert bad.exit_code == 1
+        bad_data = json.loads(bad.output)
+        assert bad_data["valid"] is False
+        assert len(bad_data["results"]) == 1
+        entry = bad_data["results"][0]
+        assert entry["status"] == "fail"
+        assert entry["file"] == str(bad_yaml)
+        assert "mission_dag_args" in entry["error"]
+        assert entry["error_type"]
+
+    def test_lint_json_duplicate_dag_ids(self, tmp_path, monkeypatch):
+        template_dir = tmp_path / "dags"
+        write_stub_blueprint(template_dir)
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        (work_dir / "first.dag.yaml").write_text(
+            "dag_id: same_id\nsteps:\n  s1:\n    blueprint: stub\n"
+        )
+        (work_dir / "second.dag.yaml").write_text(
+            "dag_id: same_id\nsteps:\n  s2:\n    blueprint: stub\n"
+        )
+        monkeypatch.chdir(work_dir)
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli, ["lint", "--template-dir", str(template_dir), "--no-entry-points", "--json"]
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert data["valid"] is False
+        assert len(data["results"]) == 2
+        assert all(r["status"] == "pass" for r in data["results"])
+        assert "same_id" in data["duplicate_dag_ids"]
+        assert len(data["duplicate_dag_ids"]["same_id"]) == 2
+
+    def test_lint_json_multiple_profiles(self, tmp_path):
+        template_dir = tmp_path / "dags"
+        write_stub_blueprint(template_dir)
+        (tmp_path / "blueprint.vars.yaml").write_text(
+            "profiles: [prod, dev]\nvars:\n  val:\n    prod: 1\n"
+        )
+        dag_file = tmp_path / "multi.dag.yaml"
+        dag_file.write_text("dag_id: multi\nsteps:\n  s:\n    blueprint: stub\n    x: ${val}\n")
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "lint",
+                str(dag_file),
+                "--root",
+                str(tmp_path),
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert data["valid"] is False
+        by_profile = {r["profile"]: r for r in data["results"]}
+        assert by_profile["prod"]["status"] == "pass"
+        assert by_profile["dev"]["status"] == "fail"
+        assert "dev" in by_profile["dev"]["error"]
+
+    def test_vars_json_resolved_and_unused(self, tmp_path):
+        (tmp_path / "blueprint.vars.yaml").write_text(
+            "profiles: [prod, dev]\n"
+            "vars:\n"
+            "  db:\n"
+            "    prod: analytics\n"
+            "    dev: sandbox\n"
+            "  batch_size: 500\n"
+            "  ratio: 0.75\n"
+            "  unused_var: 42\n"
+        )
+        dag_file = tmp_path / "demo.dag.yaml"
+        dag_file.write_text(
+            "dag_id: demo\n"
+            "vars:\n"
+            "  local_flag: true\n"
+            "steps:\n"
+            "  s:\n"
+            "    blueprint: stub\n"
+            "    a: ${db}\n"
+            "    b: ${batch_size}\n"
+            "    c: ${ratio}\n"
+            "    d: ${local_flag}\n"
+        )
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "vars",
+                str(dag_file),
+                "--root",
+                str(tmp_path),
+                "--profile",
+                "prod",
+                "--unused",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "\x1b[" not in result.output
+        data = json.loads(result.output)
+        assert data["file"] == str(dag_file)
+        assert data["profile"] == "prod"
+        assert data["declared_profiles"] == ["prod", "dev"]
+        by_name = {v["name"]: v for v in data["variables"]}
+        assert by_name["db"]["value"] == "analytics"
+        assert by_name["db"]["status"] == "resolved"
+        assert by_name["db"]["source"] == "blueprint.vars.yaml"
+        assert by_name["batch_size"]["value"] == 500
+        assert by_name["ratio"]["value"] == 0.75
+        assert by_name["local_flag"]["value"] is True
+        assert data["unused"] == ["unused_var"]
+
+    def test_vars_json_unreferenced_incomplete_profile_var_reports_error_status(self, tmp_path):
+        (tmp_path / "blueprint.vars.yaml").write_text(
+            "profiles: [prod, dev]\n"
+            "vars:\n"
+            "  used_var:\n"
+            "    prod: analytics\n"
+            "    dev: sandbox\n"
+            "  only_dev:\n"
+            "    dev: dev_only\n"
+        )
+        dag_file = tmp_path / "demo.dag.yaml"
+        dag_file.write_text("dag_id: demo\nsteps:\n  s:\n    blueprint: stub\n    a: ${used_var}\n")
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "vars",
+                str(dag_file),
+                "--root",
+                str(tmp_path),
+                "--profile",
+                "prod",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        by_name = {v["name"]: v for v in data["variables"]}
+        assert by_name["used_var"]["status"] == "resolved"
+        assert by_name["only_dev"]["status"] == "error"
+        assert by_name["only_dev"]["value"] is None
+        assert by_name["only_dev"]["error_type"] == "IncompleteVariableError"
+
+    def test_list_json_includes_entry_point_blueprint(self, tmp_path):
+        runner = CliRunner()
+        result = runner.invoke(cli, ["list", "--template-dir", str(tmp_path), "--json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        by_name = {bp["name"]: bp for bp in data["blueprints"]}
+        assert "entry_point_bp_test" in by_name
+        assert by_name["entry_point_bp_test"]["location"] == (
+            "entry_point_test_blueprints.entrypoint_bp_test"
+        )
+
+    def test_lint_json_default_dag_args_is_null(self, tmp_path):
+        template_dir = tmp_path / "dags"
+        write_stub_blueprint(template_dir)
+        yaml_file = write_dag_yaml(tmp_path, "plain")
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "lint",
+                str(yaml_file),
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["valid"] is True
+        assert data["results"][0]["dag_args"] is None
+
+    def test_vars_json_without_profile_marks_varying(self, tmp_path):
+        (tmp_path / "blueprint.vars.yaml").write_text(
+            "profiles: [prod, dev]\nvars:\n  db:\n    prod: analytics\n    dev: sandbox\n"
+        )
+        dag_file = tmp_path / "demo.dag.yaml"
+        dag_file.write_text(
+            "dag_id: demo\nvars:\n  fixed: ok\nsteps:\n  s:\n    blueprint: stub\n    a: ${db}\n"
+        )
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "vars",
+                str(dag_file),
+                "--root",
+                str(tmp_path),
+                "--unused",
+                "--output-format=json",
+            ],
+        )
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["profile"] is None
+        assert data["declared_profiles"] == ["prod", "dev"]
+        by_name = {v["name"]: v for v in data["variables"]}
+        assert by_name["db"]["status"] == "varies_by_profile"
+        assert by_name["db"]["value"] is None
+        assert by_name["fixed"]["status"] == "resolved"
+        assert by_name["fixed"]["value"] == "ok"
+        assert data["unused"] is None
+        assert "warning" in data
+
+    def test_vars_json_error(self, tmp_path):
+        dag_file = tmp_path / "broken.dag.yaml"
+        dag_file.write_text("dag_id: broken\nsteps:\n  s:\n    blueprint: stub\n    a: ${nope}\n")
+
+        runner = CliRunner()
+        result = runner.invoke(cli, ["vars", str(dag_file), "--root", str(tmp_path), "--json"])
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert "nope" in data["error"]
+        assert data["error_type"] == "UndefinedVariableError"
+
+    def test_schema_json_bypasses_tty_highlighting_and_formats_errors(self, tmp_path, monkeypatch):
+        template_dir = tmp_path / "dags"
+        write_stub_blueprint(template_dir)
+        monkeypatch.setattr("blueprint.cli.sys.stdout.isatty", lambda: True)
+
+        runner = CliRunner()
+        ok = runner.invoke(cli, ["schema", "stub", "--template-dir", str(template_dir), "--json"])
+        assert ok.exit_code == 0
+        assert "\x1b[" not in ok.output
+        assert json.loads(ok.output)["title"] == "stub"
+
+        err = runner.invoke(cli, ["schema", "--template-dir", str(template_dir), "--json"])
+        assert err.exit_code == 1
+        err_data = json.loads(err.output)
+        assert "Provide a blueprint name or use --dag-args" in err_data["error"]
+
+        out_file = tmp_path / "schema.json"
+        written = runner.invoke(
+            cli,
+            [
+                "schema",
+                "stub",
+                "--template-dir",
+                str(template_dir),
+                "--output",
+                str(out_file),
+                "--json",
+            ],
+        )
+        assert written.exit_code == 0
+        assert json.loads(written.output) == {"output": str(out_file)}
+        assert json.loads(out_file.read_text())["title"] == "stub"
+
+    def test_conflicting_json_and_text_output_format_errors(self, tmp_path):
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "list",
+                "--template-dir",
+                str(tmp_path),
+                "--no-entry-points",
+                "--output-format",
+                "text",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 2
+        assert "Cannot combine --json with --output-format=text" in result.output
+
+    def test_json_stdout_isolated_from_noisy_blueprint_imports(self, tmp_path):
+        import subprocess
+        import sys
+
+        template_dir = tmp_path / "dags"
+        template_dir.mkdir()
+        (template_dir / "noisy.py").write_text("""
+print("incidental stdout during module import")
+from pydantic import BaseModel
+from blueprint.core import Blueprint
+
+class NoisyConfig(BaseModel):
+    x: int = 1
+
+class Noisy(Blueprint[NoisyConfig]):
+    '''Noisy blueprint.'''
+    def render(self, config):
+        pass
+""")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "blueprint.cli",
+                "list",
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(proc.stdout)
+        assert [bp["name"] for bp in data["blueprints"]] == ["noisy"]
+        assert "incidental stdout during module import" in proc.stderr

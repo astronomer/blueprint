@@ -414,3 +414,60 @@ class TestLintDefaultProfile:
         assert "varies by profile" in result.stdout
         assert "no profile selected" in result.stdout
         assert "_events" in result.stdout
+
+
+class TestJsonOutput:
+    def test_list_json(self):
+        result = _run_blueprint("list", "--template-dir", DAGS_DIR, "--json")
+        assert result.returncode == 0, f"blueprint list --json failed:\n{result.stderr}"
+        data = json.loads(result.stdout)
+        names = {bp["name"] for bp in data["blueprints"]}
+        assert {"extract", "transform", "load"}.issubset(names)
+
+    def test_describe_json(self):
+        result = _run_blueprint(
+            "describe", "extract", "-v", "1", "--template-dir", DAGS_DIR, "--output-format=json"
+        )
+        assert result.returncode == 0, (
+            f"blueprint describe --output-format=json failed:\n{result.stderr}"
+        )
+        data = json.loads(result.stdout)
+        assert data["name"] == "extract"
+        assert data["version"] == 1
+        assert "source_table" in data["parameters"]
+
+    def test_lint_json(self):
+        result = _run_blueprint(
+            "lint", f"{DAGS_DIR}/simple.dag.yaml", "--template-dir", DAGS_DIR, "--json"
+        )
+        assert result.returncode == 0, f"blueprint lint --json failed:\n{result.stderr}"
+        data = json.loads(result.stdout)
+        assert data["valid"] is True
+        assert len(data["results"]) == 1
+        assert data["results"][0]["status"] == "pass"
+
+    def test_vars_json(self, tmp_path):
+        _write_vars_project(tmp_path, DAG_USING_VARS)
+        result = subprocess.run(
+            [
+                "uv",
+                "run",
+                "blueprint",
+                "vars",
+                "provided.dag.yaml",
+                "--profile",
+                "prod",
+                "--unused",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=str(tmp_path),
+        )
+        assert result.returncode == 0, f"blueprint vars --json failed:\n{result.stderr}"
+        data = json.loads(result.stdout)
+        assert data["profile"] == "prod"
+        by_name = {v["name"]: v for v in data["variables"]}
+        assert by_name["db"]["value"] == "analytics"
+        assert data["unused"] == []

@@ -886,6 +886,12 @@ blueprint schema --dag-args sandbox_dag_args > sandbox.dag.schema.json
 
 # Create new DAG interactively
 blueprint new
+
+# Machine-readable JSON output (--json or --output-format=json)
+blueprint list --json
+blueprint describe extract --output-format=json
+blueprint lint --json
+blueprint vars pipeline.dag.yaml --profile prod --json
 ```
 
 ## How is this different from DAG Factory?
