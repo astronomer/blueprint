@@ -102,7 +102,7 @@ dag_importer_configs = ["blueprint.importer.BlueprintDagImporter"]
 
 Airflow then builds a Dag from every `*.dag.yaml` file in the bundle, finding blueprints and DAG args in the bundle's Python files, applying `.airflowignore`, and showing the YAML on the Code tab. Build errors show up as import errors for the YAML file itself.
 
-The importer accepts these `kwargs`: `extensions` (default `[".yaml"]`), `pattern` (default `*.dag.yaml`; widen it together with `extensions` to load `.yml` files), `profile`, `discover_entry_points`, and `embed_source`. An extension belongs to one importer, so do not register this alongside Airflow's built-in `YamlDagImporter` for the same files.
+The importer accepts these `kwargs`: `extensions` (default `[".yaml"]`), `pattern` (default `*.dag.yaml`; widen it together with `extensions` to load `.yml` files), `profile`, `discover_entry_points`, `embed_source`, and `render_templates`. Set `render_templates` to `false` to keep runtime templates such as `{{ ds }}` in the YAML for Airflow to render, and check those files with `blueprint lint --no-render-templates`. An extension belongs to one importer, so do not register this alongside Airflow's built-in `YamlDagImporter` for the same files.
 
 ### 4. Validate
 

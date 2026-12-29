@@ -15,6 +15,12 @@ jobs:
     with:
       python-version: "3.12"
 
+  test-airflow-3-4:
+    uses: ./.github/workflows/test-reusable.yml
+    with:
+      python-version: "3.12"
+      airflow-version: "3.4.1"
+
   integration-test:
     runs-on: ubuntu-latest
     steps:

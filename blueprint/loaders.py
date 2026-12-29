@@ -71,6 +71,7 @@ def render_yaml_template(
     path: Path,
     context: dict[str, Any] | None = None,
     use_airflow_context: bool = True,
+    render_templates: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """Load a YAML file and optionally render Jinja2 templates.
 
@@ -78,6 +79,7 @@ def render_yaml_template(
         path: Path to the YAML file
         context: Additional template context
         use_airflow_context: Whether to include Airflow env/var/conn context
+        render_templates: Whether to render Jinja2 templates, or only parse the YAML
 
     Returns:
         Tuple of (parsed config dict, rendered YAML string)
@@ -91,7 +93,7 @@ def render_yaml_template(
     rendered_content = raw_content
     has_jinja = "{{" in raw_content or "{%" in raw_content
 
-    if has_jinja:
+    if render_templates and has_jinja:
         try:
             import os
 
@@ -274,6 +276,7 @@ def validate_yaml(
     profile: str | None = None,
     search_root: Path | None = None,
     bp_registry: BlueprintRegistry | None = None,
+    render_templates: bool = True,
 ) -> dict[str, Any]:
     """Validate a DAG YAML file without building the DAG.
 
@@ -291,6 +294,8 @@ def validate_yaml(
             Defaults to the YAML file's own directory.
         bp_registry: An already-discovered registry to validate against, avoiding
             rediscovery when validating many files
+        render_templates: Whether to render Jinja2 templates in the YAML. Must match the
+            setting the DAG is built with.
 
     Returns:
         The parsed and validated DAGConfig as a dict
@@ -300,7 +305,10 @@ def validate_yaml(
 
     config_path = Path(path)
     config, _rendered = render_yaml_template(
-        config_path, context={"profile": profile}, use_airflow_context=False
+        config_path,
+        context={"profile": profile},
+        use_airflow_context=False,
+        render_templates=render_templates,
     )
     config, _resolved = bp_vars.resolve(
         config, config_path, profile=profile, search_root=search_root or config_path.parent

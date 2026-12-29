@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: "ubuntu-latest"
+      airflow-version:
+        description: "Airflow version to test with, instead of the one in uv.lock"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   test:
@@ -31,6 +36,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras --dev
 
+      - name: Install Airflow ${{ inputs.airflow-version }}
+        if: inputs.airflow-version != ''
+        run: uv pip install "apache-airflow==${{ inputs.airflow-version }}"
+
       - name: Run tests
         run: |
-          uv run pytest tests/ --ignore=tests/integration -v
+          uv run --no-sync pytest tests/ --ignore=tests/integration -v

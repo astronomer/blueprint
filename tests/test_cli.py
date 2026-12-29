@@ -219,6 +219,27 @@ class Stub(Blueprint[StubConfig]):
         assert result.exit_code == 1
         assert "FAIL" in result.output
 
+    def test_lint_no_render_templates(self, tmp_path):
+        write_stub_blueprint(tmp_path)
+        yaml_file = write_dag_yaml(tmp_path, "t", 'description: "{{ ds }}"\n')
+        args = ["lint", str(yaml_file), "--template-dir", str(tmp_path)]
+
+        assert "'ds' is undefined" in CliRunner().invoke(cli, args).output
+        result = CliRunner().invoke(cli, [*args, "--no-render-templates"])
+        assert result.exit_code == 0, result.output
+
+    def test_lint_json_no_render_templates(self, tmp_path):
+        write_stub_blueprint(tmp_path)
+        yaml_file = write_dag_yaml(tmp_path, "t", 'description: "{{ ds }}"\n')
+        args = ["lint", str(yaml_file), "--template-dir", str(tmp_path), "--json"]
+
+        rendered = CliRunner().invoke(cli, args)
+        assert rendered.exit_code == 1
+        assert "'ds' is undefined" in json.loads(rendered.output)["results"][0]["error"]
+        kept = CliRunner().invoke(cli, [*args, "--no-render-templates"])
+        assert kept.exit_code == 0, kept.output
+        assert json.loads(kept.output)["valid"] is True
+
     def test_lint_no_files(self, tmp_path):
         runner = CliRunner()
         with runner.isolated_filesystem(temp_dir=tmp_path):
