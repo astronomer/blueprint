@@ -55,6 +55,8 @@ class BlueprintDagImporter(AbstractDagImporter[FileDagDefinition]):
     :param profile: Active variable profile, as for ``build_all_airflow_dags``.
     :param discover_entry_points: Whether to also discover blueprints from installed packages.
     :param embed_source: Store each Dag's YAML in ``default_args`` for the Blueprint UI plugin.
+    :param render_templates: Whether to render Jinja in the YAML when the file is parsed. Turn it
+        off to keep ``{{ ds }}`` and other runtime templates for Airflow to render.
     """
 
     supported_extensions = [".yaml"]  # noqa: RUF012
@@ -66,6 +68,7 @@ class BlueprintDagImporter(AbstractDagImporter[FileDagDefinition]):
         profile: str | None = None,
         discover_entry_points: bool = True,
         embed_source: bool = True,
+        render_templates: bool = True,
     ) -> None:
         """Configure the importer.
 
@@ -76,6 +79,7 @@ class BlueprintDagImporter(AbstractDagImporter[FileDagDefinition]):
         :param profile: Active variable profile.
         :param discover_entry_points: Whether to also discover blueprints from installed packages.
         :param embed_source: Whether to store each Dag's YAML in ``default_args``.
+        :param render_templates: Whether to render Jinja in the YAML when the file is parsed.
         """
         if extensions is not None:
             self.supported_extensions = [
@@ -85,6 +89,7 @@ class BlueprintDagImporter(AbstractDagImporter[FileDagDefinition]):
         self.profile = profile
         self.discover_entry_points = discover_entry_points
         self.embed_source = embed_source
+        self.render_templates = render_templates
         self._registries: dict[Path, BlueprintRegistry] = {}
 
     def can_handle(self, definition: DagDefinition | str | Path) -> bool:
@@ -159,7 +164,7 @@ class BlueprintDagImporter(AbstractDagImporter[FileDagDefinition]):
                 dag_config = _load_dag_config(
                     yaml_path,
                     bundle_root,
-                    render_templates=True,
+                    render_templates=self.render_templates,
                     template_context=None,
                     profile=self.profile,
                 )

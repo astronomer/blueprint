@@ -12,6 +12,19 @@ from blueprint.builder import SOURCE_YAML_KEY
 from blueprint.importer import BlueprintDagImporter
 from tests.conftest import write_dag_args, write_dag_yaml, write_stub_blueprint
 
+ECHO_BLUEPRINT_SOURCE = """
+from pydantic import BaseModel
+from blueprint.core import Blueprint
+
+class EchoConfig(BaseModel):
+    cmd: str
+
+class Echo(Blueprint[EchoConfig]):
+    def render(self, config):
+        from airflow.providers.standard.operators.bash import BashOperator
+        return BashOperator(task_id=self.step_id, bash_command=config.cmd)
+"""
+
 
 def _bundle(path):
     return SimpleNamespace(name="test", path=path)
@@ -102,6 +115,19 @@ class TestImport:
             0
         ]
         assert SOURCE_YAML_KEY not in dag.default_args
+
+    def test_render_templates_off_keeps_runtime_templates(self, bundle_dir):
+        """``{{ ds }}`` fails at parse time by default, and reaches the operator when rendering is off."""
+        (bundle_dir / "echo.py").write_text(ECHO_BLUEPRINT_SOURCE)
+        (bundle_dir / "t.dag.yaml").write_text(
+            'dag_id: t\nsteps:\n  s1:\n    blueprint: echo\n    cmd: "echo {{ ds }}"\n'
+        )
+
+        rendered = _import(BlueprintDagImporter(), bundle_dir, "t.dag.yaml")
+        kept = _import(BlueprintDagImporter(render_templates=False), bundle_dir, "t.dag.yaml")
+
+        assert "'ds' is undefined" in rendered.errors[0].message
+        assert kept.dags[0].task_dict["s1"].bash_command == "echo {{ ds }}"
 
     def test_uses_dag_args_from_bundle(self, bundle_dir):
         """A ``BlueprintDagArgs`` template defined in the bundle is found and applied to the built Dag."""

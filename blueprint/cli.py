@@ -179,6 +179,7 @@ def _validate_config(
     bp_registry: BlueprintRegistry,
     profile: str | None = None,
     search_root: Path | None = None,
+    render_templates: bool = True,
     *,
     json_output: bool = False,
 ) -> dict[str, Any]:
@@ -189,6 +190,7 @@ def _validate_config(
         bp_registry: An already-discovered registry to validate against.
         profile: Active variable profile.
         search_root: Outermost directory searched for vars files.
+        render_templates: Whether to render Jinja in the YAML before validating it.
         json_output: Suppress human-readable console output when emitting JSON.
 
     Returns:
@@ -201,6 +203,7 @@ def _validate_config(
             bp_registry=bp_registry,
             profile=profile,
             search_root=search_root,
+            render_templates=render_templates,
         )
     except Exception as e:
         return _lint_failure(config_path, profile, e, json_output=json_output)
@@ -258,6 +261,7 @@ def _lint_configs(
     reg: BlueprintRegistry,
     profile: str | None,
     vars_root: Path,
+    render_templates: bool,
     *,
     json_output: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, list[Path]], bool]:
@@ -276,7 +280,12 @@ def _lint_configs(
             continue
         results = [
             _validate_config(
-                config_path, reg, profile=p, search_root=vars_root, json_output=json_output
+                config_path,
+                reg,
+                profile=p,
+                search_root=vars_root,
+                render_templates=render_templates,
+                json_output=json_output,
             )
             for p in profiles_to_check
         ]
@@ -319,6 +328,12 @@ def _lint_configs(
     "directory; set it to the same path build_all_airflow_dags() uses.",
 )
 @click.option("--profile", default=None, help="Variable profile to resolve against.")
+@click.option(
+    "--render-templates/--no-render-templates",
+    default=True,
+    help="Render Jinja in the YAML before validating it. Turn it off for DAGs built with "
+    "render_templates=False.",
+)
 @_output_format_options
 def lint(
     path: str | None,
@@ -326,6 +341,7 @@ def lint(
     entry_points: bool,
     root: str | None,
     profile: str | None,
+    render_templates: bool,
     *,
     output_format: str = "text",
     as_json: bool = False,
@@ -362,7 +378,7 @@ def lint(
     )
     with _isolate_stdout(json_output):
         all_results, duplicates, errors_found = _lint_configs(
-            configs_to_check, reg, profile, vars_root, json_output=json_output
+            configs_to_check, reg, profile, vars_root, render_templates, json_output=json_output
         )
 
     if json_output:

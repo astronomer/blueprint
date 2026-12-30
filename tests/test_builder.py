@@ -470,8 +470,8 @@ class TestBuilder:
         dag = builder.build(config)
         first = dag.task_dict["my_chained.first"]
         second = dag.task_dict["my_chained.second"]
-        assert str(first.trigger_rule) == "all_done"
-        assert str(second.trigger_rule) == "all_success"
+        assert first.trigger_rule == "all_done"
+        assert second.trigger_rule == "all_success"
 
     def test_trigger_rule_none_preserves_default(self, builder):
         config = DAGConfig(
@@ -482,7 +482,7 @@ class TestBuilder:
         )
         dag = builder.build(config)
         task = dag.task_dict["my_load"]
-        assert str(task.trigger_rule) == "all_success"
+        assert task.trigger_rule == "all_success"
 
     def test_trigger_rule_without_depends_on(self, builder):
         config = DAGConfig(
@@ -1791,10 +1791,13 @@ class TestEmbeddedSourceYaml:
         assert "blueprint_source" not in dag.default_args
 
     def test_yaml_survives_serialization_and_tasks_ignore_it(self, tmp_path):
-        from airflow.serialization.serialized_objects import SerializedDAG
+        from airflow.serialization import serialized_objects
 
+        serializer = getattr(
+            serialized_objects, "DagSerialization", serialized_objects.SerializedDAG
+        )
         (dag,) = self._build(tmp_path)
-        restored = SerializedDAG.from_dict(SerializedDAG.to_dict(dag))
+        restored = serializer.from_dict(serializer.to_dict(dag))
         assert restored.default_args["blueprint_source"] == self.yaml_path.read_text()
         for task in restored.tasks:
             assert not hasattr(task, "blueprint_source")
