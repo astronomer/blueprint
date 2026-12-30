@@ -446,6 +446,11 @@ class TestJsonOutput:
         assert len(data["results"]) == 1
         assert data["results"][0]["status"] == "pass"
 
+    def test_schema_json(self):
+        result = _run_blueprint("schema", "load", "--template-dir", DAGS_DIR, "--json")
+        assert result.returncode == 0, f"blueprint schema --json failed:\n{result.stderr}"
+        assert json.loads(result.stdout)["title"] == "load"
+
     def test_vars_json(self, tmp_path):
         _write_vars_project(tmp_path, DAG_USING_VARS)
         result = subprocess.run(

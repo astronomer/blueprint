@@ -59,6 +59,13 @@ blueprint lint
 blueprint vars dags/satellite_telemetry.dag.yaml --profile flight
 ```
 
+To read the results from a script, add `--json`:
+
+```bash
+blueprint lint --json
+blueprint vars dags/satellite_telemetry.dag.yaml --profile flight --json
+```
+
 ### Loader (`dags/loader.py`)
 
 `build_all_airflow_dags()` with an `on_dag_built` callback and a `profile`. The

@@ -4,6 +4,7 @@ import contextlib
 import copy
 import datetime as dt
 import json
+import math
 import sys
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -29,16 +30,34 @@ console = Console()
 
 def _json_default(value: Any) -> Any:
     """Convert non-JSON-native values for CLI JSON serialization."""
-    if isinstance(value, (dt.datetime, dt.date)):
+    if isinstance(value, dt.date):
         return value.isoformat()
-    if isinstance(value, Path):
-        return str(value)
     return str(value)
+
+
+def _replace_non_finite(value: Any) -> Any:
+    """Replace floats that JSON cannot represent with their string names."""
+    if isinstance(value, dict):
+        return {key: _replace_non_finite(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_replace_non_finite(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
+def _to_json(payload: Any) -> str:
+    """Serialize a payload as indented, standard JSON."""
+    return json.dumps(
+        _replace_non_finite(payload), indent=2, default=_json_default, allow_nan=False
+    )
 
 
 def _emit_json(payload: Any) -> None:
     """Write formatted JSON to stdout without Rich wrapping or ANSI codes."""
-    click.echo(json.dumps(payload, indent=2, default=_json_default))
+    click.echo(_to_json(payload))
 
 
 @contextlib.contextmanager
@@ -56,10 +75,11 @@ def _emit_error(
     *,
     json_output: bool = False,
     hint: str | None = None,
+    json_fields: dict[str, Any] | None = None,
 ) -> None:
     """Report a CLI error in either human-readable or JSON format."""
     if json_output:
-        payload: dict[str, Any] = {"error": str(error)}
+        payload: dict[str, Any] = {**(json_fields or {}), "error": str(error)}
         if isinstance(error, Exception):
             payload["error_type"] = type(error).__name__
         if hint:
@@ -132,6 +152,28 @@ def _get_configs_to_check(path: str | None) -> list[Path]:
     return discover_yaml_files(Path(), "*.dag.yaml")
 
 
+def _lint_failure(
+    config_path: Path, profile: str | None, error: Exception, *, json_output: bool
+) -> dict[str, Any]:
+    """Report a failed validation and return its result entry."""
+    if not json_output:
+        label = escape(f"{config_path}" + (f" [{profile}]" if profile else ""))
+        console.print(f"[red]FAIL[/red] {label}")
+        if hasattr(error, "_format_message") and callable(error._format_message):
+            console.print(error._format_message())
+        else:
+            console.print(f"  [red]Error:[/red] {error}")
+    return {
+        "file": str(config_path),
+        "profile": profile,
+        "status": "fail",
+        "dag_id": None,
+        "dag_args": None,
+        "error": str(error),
+        "error_type": type(error).__name__,
+    }
+
+
 def _validate_config(
     config_path: Path,
     bp_registry: BlueprintRegistry,
@@ -161,21 +203,7 @@ def _validate_config(
             search_root=search_root,
         )
     except Exception as e:
-        if not json_output:
-            console.print(f"[red]FAIL[/red] {label}")
-            if hasattr(e, "_format_message") and callable(e._format_message):
-                console.print(e._format_message())
-            else:
-                console.print(f"  [red]Error:[/red] {e}")
-        return {
-            "file": str(config_path),
-            "profile": profile,
-            "status": "fail",
-            "dag_id": None,
-            "dag_args": None,
-            "error": str(e),
-            "error_type": type(e).__name__,
-        }
+        return _lint_failure(config_path, profile, e, json_output=json_output)
     else:
         dag_id = result.get("dag_id")
         template = bp_registry.resolve_dag_args(config_path)
@@ -240,7 +268,12 @@ def _lint_configs(
     all_results: list[dict[str, Any]] = []
 
     for config_path in configs_to_check:
-        profiles_to_check = _profiles_for_config(config_path, profile, vars_root)
+        try:
+            profiles_to_check = _profiles_for_config(config_path, profile, vars_root)
+        except Exception as e:
+            all_results.append(_lint_failure(config_path, None, e, json_output=json_output))
+            errors_found = True
+            continue
         results = [
             _validate_config(
                 config_path, reg, profile=p, search_root=vars_root, json_output=json_output
@@ -321,7 +354,12 @@ def lint(
             console.print("[yellow]No .dag.yaml files found.[/yellow]")
         return
 
-    reg = _discover(template_dir, entry_points, json_output=json_output)
+    reg = _discover(
+        template_dir,
+        entry_points,
+        json_output=json_output,
+        json_fields={"valid": False, "results": [], "duplicate_dag_ids": {}},
+    )
     with _isolate_stdout(json_output):
         all_results, duplicates, errors_found = _lint_configs(
             configs_to_check, reg, profile, vars_root, json_output=json_output
@@ -776,6 +814,7 @@ def _discover(
     entry_points: bool,
     *,
     json_output: bool = False,
+    json_fields: dict[str, Any] | None = None,
 ) -> BlueprintRegistry:
     """Discover blueprints and templates, reporting discovery failures instead of raising."""
     from blueprint.loaders import get_registry
@@ -784,7 +823,7 @@ def _discover(
         with _isolate_stdout(json_output):
             return get_registry(template_dir, discover_entry_points=entry_points)
     except Exception as e:
-        _emit_error(e, json_output=json_output)
+        _emit_error(e, json_output=json_output, json_fields=json_fields)
         sys.exit(1)
 
 
@@ -867,6 +906,27 @@ def _build_dag_yaml_schema(dag_args_schema: dict) -> dict:
     return schema
 
 
+def _write_schema(schema_data: dict[str, Any], output: str | None, *, json_output: bool) -> None:
+    """Write a schema to a file or stdout."""
+    json_str = _to_json(schema_data)
+
+    if output:
+        try:
+            Path(output).write_text(json_str)
+        except OSError as e:
+            _emit_error(e, json_output=json_output)
+            sys.exit(1)
+        if json_output:
+            _emit_json({"output": output})
+        else:
+            console.print(f"[green]Schema written to {output}[/green]")
+    elif not json_output and sys.stdout.isatty():
+        syntax = Syntax(json_str, "json", theme="monokai")
+        console.print(syntax)
+    else:
+        click.echo(json_str)
+
+
 @cli.command()
 @click.argument("blueprint_name", required=False, default=None)
 @click.option(
@@ -922,7 +982,9 @@ def schema(
         dag_args_cls = _dag_args_template_or_exit(
             reg, dag_args, template_dir, json_output=json_output
         )
-        schema_data = _build_dag_yaml_schema(dag_args_cls.get_schema())
+        with _isolate_stdout(json_output):
+            raw_schema = dag_args_cls.get_schema()
+        schema_data = _build_dag_yaml_schema(raw_schema)
     else:
         assert blueprint_name is not None
         try:
@@ -955,19 +1017,7 @@ def schema(
                 "discriminator": {"propertyName": "version"},
             }
 
-    json_str = json.dumps(schema_data, indent=2)
-
-    if output:
-        Path(output).write_text(json_str)
-        if json_output:
-            _emit_json({"output": output})
-        else:
-            console.print(f"[green]Schema written to {output}[/green]")
-    elif not json_output and sys.stdout.isatty():
-        syntax = Syntax(json_str, "json", theme="monokai")
-        console.print(syntax)
-    else:
-        click.echo(json_str)
+    _write_schema(schema_data, output, json_output=json_output)
 
 
 def _select_blueprint(blueprints: list[dict[str, Any]]) -> dict[str, Any]:

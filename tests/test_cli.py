@@ -1379,3 +1379,140 @@ class Noisy(Blueprint[NoisyConfig]):
         data = json.loads(proc.stdout)
         assert [bp["name"] for bp in data["blueprints"]] == ["noisy"]
         assert "incidental stdout during module import" in proc.stderr
+
+    def test_lint_reports_broken_vars_file_and_checks_remaining_files(self, tmp_path, monkeypatch):
+        template_dir = tmp_path / "templates"
+        write_stub_blueprint(template_dir)
+        work_dir = tmp_path / "work"
+        (work_dir / "bad").mkdir(parents=True)
+        (work_dir / "bad" / "blueprint.vars.yaml").write_text("profiles: [prod\n")
+        for path, dag_id in (("bad/broken", "broken"), ("good", "good")):
+            (work_dir / f"{path}.dag.yaml").write_text(
+                f"dag_id: {dag_id}\nsteps:\n  s:\n    blueprint: stub\n"
+            )
+        monkeypatch.chdir(work_dir)
+        args = ["lint", "--template-dir", str(template_dir), "--no-entry-points"]
+
+        result = CliRunner().invoke(cli, [*args, "--json"])
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert data["valid"] is False
+        by_file = {Path(entry["file"]).name: entry for entry in data["results"]}
+        assert by_file["broken.dag.yaml"]["error_type"] == "ProfileError"
+        assert by_file["good.dag.yaml"]["status"] == "pass"
+
+        text = CliRunner().invoke(cli, args)
+        assert text.exit_code == 1
+        assert "FAIL" in text.output
+        assert "PASS" in text.output
+
+    def test_lint_json_discovery_error_keeps_result_fields(self, tmp_path):
+        template_dir = tmp_path / "dags"
+        write_dag_args(template_dir / "a", "ADagArgs", default=True)
+        write_dag_args(template_dir / "b", "BDagArgs", default=True)
+        dag_file = tmp_path / "x.dag.yaml"
+        dag_file.write_text("dag_id: x\nsteps: {}\n")
+
+        result = CliRunner().invoke(
+            cli,
+            [
+                "lint",
+                str(dag_file),
+                "--template-dir",
+                str(template_dir),
+                "--no-entry-points",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert data["valid"] is False
+        assert data["results"] == []
+        assert data["error_type"] == "MultipleDefaultDagArgsError"
+
+    def test_json_output_has_no_non_finite_numbers(self, tmp_path):
+        def reject(constant):
+            raise AssertionError(constant)
+
+        dag_file = tmp_path / "demo.dag.yaml"
+        dag_file.write_text(
+            "dag_id: demo\nvars:\n  high: .inf\n  low: -.inf\n  missing: .nan\n"
+            "steps:\n  s:\n    blueprint: stub\n"
+        )
+        result = CliRunner().invoke(cli, ["vars", str(dag_file), "--json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output, parse_constant=reject)
+        assert {v["name"]: v["value"] for v in data["variables"]} == {
+            "high": "Infinity",
+            "low": "-Infinity",
+            "missing": "NaN",
+        }
+
+        template_dir = tmp_path / "dags"
+        template_dir.mkdir()
+        (template_dir / "bp.py").write_text("""
+from pydantic import BaseModel
+from blueprint.core import Blueprint
+
+class LimitConfig(BaseModel):
+    limit: float = float("inf")
+
+class Limit(Blueprint[LimitConfig]):
+    def render(self, config):
+        pass
+""")
+        for command in ("describe", "schema"):
+            result = CliRunner().invoke(
+                cli,
+                [
+                    command,
+                    "limit",
+                    "--template-dir",
+                    str(template_dir),
+                    "--no-entry-points",
+                    "--json",
+                ],
+            )
+            assert result.exit_code == 0
+            json.loads(result.output, parse_constant=reject)
+
+    def test_schema_dag_args_json_isolates_schema_output(self, tmp_path, capfd):
+        (tmp_path / "args.py").write_text("""
+from pydantic import BaseModel
+from blueprint.core import BlueprintDagArgs
+
+class NoisyConfig(BaseModel):
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler):
+        print("schema noise")
+        return handler(core_schema)
+
+class NoisyDagArgs(BlueprintDagArgs[NoisyConfig]):
+    def render(self, config):
+        return {}
+""")
+        cli.main(
+            ["schema", "--dag-args=", "--template-dir", str(tmp_path), "--json"],
+            standalone_mode=False,
+        )
+        captured = capfd.readouterr()
+        assert json.loads(captured.out)["title"] == "DAG"
+        assert "schema noise" in captured.err
+
+    def test_schema_json_reports_write_error(self, tmp_path):
+        template_dir = tmp_path / "dags"
+        write_stub_blueprint(template_dir)
+        result = CliRunner().invoke(
+            cli,
+            [
+                "schema",
+                "stub",
+                "--template-dir",
+                str(template_dir),
+                "-o",
+                str(tmp_path / "missing" / "schema.json"),
+                "--json",
+            ],
+        )
+        assert result.exit_code == 1
+        assert json.loads(result.output)["error_type"] == "FileNotFoundError"
