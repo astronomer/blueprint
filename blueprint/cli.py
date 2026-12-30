@@ -1,13 +1,18 @@
 """Blueprint CLI for managing reusable task templates and validating DAG definitions."""
 
+import contextlib
 import copy
+import datetime as dt
 import json
+import math
 import sys
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
 import click
 import yaml
+from click.core import ParameterSource
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -21,6 +26,108 @@ from blueprint.registry import BlueprintRegistry
 from blueprint.utils import display_path
 
 console = Console()
+
+
+def _json_default(value: Any) -> Any:
+    """Convert non-JSON-native values for CLI JSON serialization."""
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return str(value)
+
+
+def _replace_non_finite(value: Any) -> Any:
+    """Replace floats that JSON cannot represent with their string names."""
+    if isinstance(value, dict):
+        return {key: _replace_non_finite(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_replace_non_finite(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
+def _to_json(payload: Any) -> str:
+    """Serialize a payload as indented, standard JSON."""
+    return json.dumps(
+        _replace_non_finite(payload), indent=2, default=_json_default, allow_nan=False
+    )
+
+
+def _emit_json(payload: Any) -> None:
+    """Write formatted JSON to stdout without Rich wrapping or ANSI codes."""
+    click.echo(_to_json(payload))
+
+
+@contextlib.contextmanager
+def _isolate_stdout(enabled: bool) -> Generator[None, None, None]:
+    """Redirect incidental stdout output to stderr while preparing JSON responses."""
+    if not enabled:
+        yield
+        return
+    with contextlib.redirect_stdout(sys.stderr):
+        yield
+
+
+def _emit_error(
+    error: Exception | str,
+    *,
+    json_output: bool = False,
+    hint: str | None = None,
+    json_fields: dict[str, Any] | None = None,
+) -> None:
+    """Report a CLI error in either human-readable or JSON format."""
+    if json_output:
+        payload: dict[str, Any] = {**(json_fields or {}), "error": str(error)}
+        if isinstance(error, Exception):
+            payload["error_type"] = type(error).__name__
+        if hint:
+            payload["hint"] = hint
+        _emit_json(payload)
+        return
+
+    if (
+        isinstance(error, Exception)
+        and hasattr(error, "_format_message")
+        and callable(error._format_message)
+    ):
+        console.print(error._format_message())
+    else:
+        suffix = f"\n  • {hint}" if hint else ""
+        console.print(f"[red]Error:[/red] {error}{suffix}")
+
+
+def _output_format_options(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Attach --output-format and --json options to a Click command."""
+    func = click.option(
+        "--json",
+        "as_json",
+        is_flag=True,
+        default=False,
+        help="Output as JSON (shorthand for --output-format=json).",
+    )(func)
+    return click.option(
+        "--output-format",
+        "output_format",
+        type=click.Choice(["text", "json"], case_sensitive=False),
+        default="text",
+        help="Output format (default: text).",
+    )(func)
+
+
+def _use_json_output(output_format: str, as_json: bool) -> bool:
+    """Resolve whether the active command should emit JSON."""
+    ctx = click.get_current_context(silent=True)
+    if (
+        as_json
+        and ctx is not None
+        and ctx.get_parameter_source("output_format") is ParameterSource.COMMANDLINE
+        and output_format.lower() != "json"
+    ):
+        msg = "Cannot combine --json with --output-format=text."
+        raise click.UsageError(msg)
+    return as_json or output_format.lower() == "json"
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -45,12 +152,36 @@ def _get_configs_to_check(path: str | None) -> list[Path]:
     return discover_yaml_files(Path(), "*.dag.yaml")
 
 
+def _lint_failure(
+    config_path: Path, profile: str | None, error: Exception, *, json_output: bool
+) -> dict[str, Any]:
+    """Report a failed validation and return its result entry."""
+    if not json_output:
+        label = escape(f"{config_path}" + (f" [{profile}]" if profile else ""))
+        console.print(f"[red]FAIL[/red] {label}")
+        if hasattr(error, "_format_message") and callable(error._format_message):
+            console.print(error._format_message())
+        else:
+            console.print(f"  [red]Error:[/red] {error}")
+    return {
+        "file": str(config_path),
+        "profile": profile,
+        "status": "fail",
+        "dag_id": None,
+        "dag_args": None,
+        "error": str(error),
+        "error_type": type(error).__name__,
+    }
+
+
 def _validate_config(
     config_path: Path,
     bp_registry: BlueprintRegistry,
     profile: str | None = None,
     search_root: Path | None = None,
-) -> tuple[bool, str | None]:
+    *,
+    json_output: bool = False,
+) -> dict[str, Any]:
     """Validate a single configuration file.
 
     Args:
@@ -58,9 +189,10 @@ def _validate_config(
         bp_registry: An already-discovered registry to validate against.
         profile: Active variable profile.
         search_root: Outermost directory searched for vars files.
+        json_output: Suppress human-readable console output when emitting JSON.
 
     Returns:
-        tuple of (success, dag_id)
+        Dictionary describing the validation result for this file and profile.
     """
     label = escape(f"{config_path}" + (f" [{profile}]" if profile else ""))
     try:
@@ -71,18 +203,26 @@ def _validate_config(
             search_root=search_root,
         )
     except Exception as e:
-        console.print(f"[red]FAIL[/red] {label}")
-        if hasattr(e, "_format_message") and callable(e._format_message):
-            console.print(e._format_message())
-        else:
-            console.print(f"  [red]Error:[/red] {e}")
-        return False, None
+        return _lint_failure(config_path, profile, e, json_output=json_output)
     else:
         dag_id = result.get("dag_id")
         template = bp_registry.resolve_dag_args(config_path)
-        applied = "" if template is DefaultDagArgs else f", dag_args={template.template_name()}"
-        console.print(f"[green]PASS[/green] {label} (dag_id={dag_id}{applied})")
-        return True, dag_id
+        dag_args_name = None if template is DefaultDagArgs else template.template_name()
+        if not json_output:
+            applied = "" if dag_args_name is None else f", dag_args={dag_args_name}"
+            console.print(f"[green]PASS[/green] {label} (dag_id={dag_id}{applied})")
+        return {
+            "file": str(config_path),
+            "profile": profile,
+            "status": "pass",
+            "dag_id": dag_id,
+            "dag_args": dag_args_name,
+        }
+
+
+def _find_duplicate_dag_ids(dag_ids_to_files: dict[str, list[Path]]) -> dict[str, list[Path]]:
+    """Return DAG IDs mapped to multiple configuration files."""
+    return {dag_id: files for dag_id, files in dag_ids_to_files.items() if len(files) > 1}
 
 
 def _check_duplicate_dag_ids(dag_ids_to_files: dict[str, list[Path]]) -> bool:
@@ -93,14 +233,74 @@ def _check_duplicate_dag_ids(dag_ids_to_files: dict[str, list[Path]]) -> bool:
     """
     from blueprint.errors import DuplicateDAGIdError
 
+    duplicates = _find_duplicate_dag_ids(dag_ids_to_files)
+    for dag_id, config_files in duplicates.items():
+        console.print("\n[red]Duplicate DAG ID detected:[/red]")
+        error = DuplicateDAGIdError(dag_id, config_files)
+        console.print(str(error))
+    return bool(duplicates)
+
+
+def _profiles_for_config(
+    config_path: Path, profile: str | None, vars_root: Path
+) -> list[str | None]:
+    """Return the profiles to validate a configuration file against."""
+    if profile is not None:
+        return [profile]
+    from blueprint.vars import declared_profiles
+
+    declared = declared_profiles(config_path, search_root=vars_root)
+    return list(declared) if declared else [None]
+
+
+def _lint_configs(
+    configs_to_check: list[Path],
+    reg: BlueprintRegistry,
+    profile: str | None,
+    vars_root: Path,
+    *,
+    json_output: bool,
+) -> tuple[list[dict[str, Any]], dict[str, list[Path]], bool]:
+    """Validate all config files and collect results, duplicate DAG IDs, and error state."""
     errors_found = False
-    for dag_id, config_files in dag_ids_to_files.items():
-        if len(config_files) > 1:
+    dag_ids_to_files: dict[str, list[Path]] = {}
+    valid_count = 0
+    all_results: list[dict[str, Any]] = []
+
+    for config_path in configs_to_check:
+        try:
+            profiles_to_check = _profiles_for_config(config_path, profile, vars_root)
+        except Exception as e:
+            all_results.append(_lint_failure(config_path, None, e, json_output=json_output))
             errors_found = True
-            console.print("\n[red]Duplicate DAG ID detected:[/red]")
-            error = DuplicateDAGIdError(dag_id, config_files)
-            console.print(str(error))
-    return errors_found
+            continue
+        results = [
+            _validate_config(
+                config_path, reg, profile=p, search_root=vars_root, json_output=json_output
+            )
+            for p in profiles_to_check
+        ]
+        all_results.extend(results)
+        success = all(entry["status"] == "pass" for entry in results)
+
+        seen_ids = {
+            entry["dag_id"] for entry in results if entry["status"] == "pass" and entry["dag_id"]
+        }
+        for dag_id in seen_ids:
+            dag_ids_to_files.setdefault(dag_id, []).append(config_path)
+
+        if success and seen_ids:
+            valid_count += 1
+        elif not success:
+            errors_found = True
+
+    duplicates = _find_duplicate_dag_ids(dag_ids_to_files) if valid_count > 1 else {}
+    if duplicates:
+        errors_found = True
+        if not json_output:
+            _check_duplicate_dag_ids(dag_ids_to_files)
+
+    return all_results, duplicates, errors_found
 
 
 @cli.command()
@@ -119,12 +319,16 @@ def _check_duplicate_dag_ids(dag_ids_to_files: dict[str, list[Path]]) -> bool:
     "directory; set it to the same path build_all_airflow_dags() uses.",
 )
 @click.option("--profile", default=None, help="Variable profile to resolve against.")
+@_output_format_options
 def lint(
     path: str | None,
     template_dir: str | None,
     entry_points: bool,
     root: str | None,
     profile: str | None,
+    *,
+    output_format: str = "text",
+    as_json: bool = False,
 ):
     """Validate DAG YAML definitions.
 
@@ -138,49 +342,39 @@ def lint(
     --root scopes the search for blueprint.vars.yaml files only; it does not
     change which .dag.yaml files are validated.
     """
+    json_output = _use_json_output(output_format, as_json)
     vars_root = Path(root) if root else Path.cwd()
-    configs_to_check = _get_configs_to_check(path)
+    with _isolate_stdout(json_output):
+        configs_to_check = _get_configs_to_check(path)
 
     if not configs_to_check:
-        console.print("[yellow]No .dag.yaml files found.[/yellow]")
+        if json_output:
+            _emit_json({"valid": True, "results": [], "duplicate_dag_ids": {}})
+        else:
+            console.print("[yellow]No .dag.yaml files found.[/yellow]")
         return
 
-    reg = _discover(template_dir, entry_points)
+    reg = _discover(
+        template_dir,
+        entry_points,
+        json_output=json_output,
+        json_fields={"valid": False, "results": [], "duplicate_dag_ids": {}},
+    )
+    with _isolate_stdout(json_output):
+        all_results, duplicates, errors_found = _lint_configs(
+            configs_to_check, reg, profile, vars_root, json_output=json_output
+        )
 
-    errors_found = False
-    dag_ids_to_files: dict[str, list[Path]] = {}
-    valid_count = 0
-
-    for config_path in configs_to_check:
-        # With no profile named, validate against every profile the project
-        # declares -- strictly more checking than picking one arbitrarily.
-        if profile is not None:
-            profiles_to_check: list[str | None] = [profile]
-        else:
-            from blueprint.vars import declared_profiles
-
-            declared = declared_profiles(config_path, search_root=vars_root)
-            profiles_to_check = list(declared) if declared else [None]
-
-        results = [
-            _validate_config(config_path, reg, profile=p, search_root=vars_root)
-            for p in profiles_to_check
-        ]
-        success = all(ok for ok, _ in results)
-
-        # Record every profile's dag_id: a collision may only exist under one
-        # of them, e.g. when the id itself is built from a variable.
-        seen_ids = {d for ok, d in results if ok and d}
-        for dag_id in seen_ids:
-            dag_ids_to_files.setdefault(dag_id, []).append(config_path)
-
-        if success and seen_ids:
-            valid_count += 1
-        elif not success:
-            errors_found = True
-
-    if valid_count > 1 and _check_duplicate_dag_ids(dag_ids_to_files):
-        errors_found = True
+    if json_output:
+        _emit_json(
+            {
+                "valid": not errors_found,
+                "results": all_results,
+                "duplicate_dag_ids": {
+                    dag_id: [str(p) for p in files] for dag_id, files in duplicates.items()
+                },
+            }
+        )
 
     if errors_found:
         sys.exit(1)
@@ -244,6 +438,50 @@ def _vars_table(resolved, config_path: Path, declared: list[str]) -> Table:
     return table
 
 
+def _serialize_vars(
+    resolved: Any,
+    config_path: Path,
+    declared: list[str],
+    *,
+    unused: bool,
+    referenced_known: bool,
+) -> dict[str, Any]:
+    """Build a JSON-serializable payload describing resolved DAG variables."""
+    from blueprint import vars as bp_vars
+
+    base = config_path.parent.resolve()
+    variables: list[dict[str, Any]] = []
+    for name in sorted(resolved.available):
+        source = resolved.sources.get(name)
+        source_str = display_path(str(source), base=base) if source else None
+        entry: dict[str, Any] = {"name": name, "value": None, "source": source_str}
+        try:
+            entry["value"] = resolved.resolve_name(name)
+            entry["status"] = "resolved"
+        except Exception as e:
+            if resolved.profile is None and isinstance(resolved.available[name], dict):
+                entry["status"] = "varies_by_profile"
+            else:
+                entry["status"] = "error"
+                entry["error"] = str(e)
+                entry["error_type"] = type(e).__name__
+        variables.append(entry)
+
+    payload: dict[str, Any] = {
+        "file": str(config_path),
+        "profile": resolved.profile,
+        "declared_profiles": declared,
+        "variables": variables,
+    }
+    if unused:
+        if referenced_known:
+            payload["unused"] = bp_vars.unused_variables(resolved)
+        else:
+            payload["unused"] = None
+            payload["warning"] = "Pass --profile to see which variables this DAG references."
+    return payload
+
+
 @cli.command("vars")
 @click.argument("path", type=click.Path(exists=True))
 @click.option(
@@ -260,32 +498,52 @@ def _vars_table(resolved, config_path: Path, declared: list[str]) -> Table:
     default=False,
     help="Show variables this DAG does not reference.",
 )
-def show_vars(path: str, profile: str | None, unused: bool, root: str | None):
+@_output_format_options
+def show_vars(
+    path: str,
+    profile: str | None,
+    unused: bool,
+    root: str | None,
+    *,
+    output_format: str = "text",
+    as_json: bool = False,
+):
     """Show resolved variables for a DAG YAML file, and where each came from."""
     from blueprint import vars as bp_vars
     from blueprint.loaders import render_yaml_template
 
+    json_output = _use_json_output(output_format, as_json)
     config_path = Path(path)
 
     try:
-        config, _ = render_yaml_template(
-            config_path, context={"profile": profile}, use_airflow_context=False
-        )
-        vars_root = Path(root) if root else Path.cwd()
-        declared = bp_vars.declared_profiles(config_path, search_root=vars_root)
-        resolved = bp_vars.collect(config, config_path, profile=profile, search_root=vars_root)
-        referenced_known = False
-        if profile is not None or not declared:
-            _remaining, full = bp_vars.resolve(
-                config, config_path, profile=profile, search_root=vars_root
+        with _isolate_stdout(json_output):
+            config, _ = render_yaml_template(
+                config_path, context={"profile": profile}, use_airflow_context=False
             )
-            resolved, referenced_known = full, True
+            vars_root = Path(root) if root else Path.cwd()
+            declared = bp_vars.declared_profiles(config_path, search_root=vars_root)
+            resolved = bp_vars.collect(config, config_path, profile=profile, search_root=vars_root)
+            referenced_known = False
+            if profile is not None or not declared:
+                _remaining, full = bp_vars.resolve(
+                    config, config_path, profile=profile, search_root=vars_root
+                )
+                resolved, referenced_known = full, True
     except Exception as e:
-        if hasattr(e, "_format_message") and callable(e._format_message):
-            console.print(e._format_message())
-        else:
-            console.print(f"[red]Error:[/red] {e}")
+        _emit_error(e, json_output=json_output)
         sys.exit(1)
+
+    if json_output:
+        _emit_json(
+            _serialize_vars(
+                resolved,
+                config_path,
+                declared,
+                unused=unused,
+                referenced_known=referenced_known,
+            )
+        )
+        return
 
     console.print(_vars_table(resolved, config_path, declared))
 
@@ -301,6 +559,50 @@ def show_vars(path: str, profile: str | None, unused: bool, root: str | None):
             console.print("\n[green]Every variable in scope is referenced by this DAG.[/green]")
 
 
+def _serialize_list_output(
+    blueprints: list[dict[str, Any]],
+    dag_args_templates: list[dict[str, Any]],
+    base: Path,
+) -> dict[str, Any]:
+    """Build a JSON-serializable payload for `blueprint list`."""
+    serialized_blueprints = []
+    for bp in blueprints:
+        latest_location = bp["locations"].get(bp["latest_version"])
+        serialized_blueprints.append(
+            {
+                "name": bp["name"],
+                "class": bp["class"],
+                "description": bp["description"],
+                "versions": bp["versions"],
+                "latest_version": bp["latest_version"],
+                "location": display_path(latest_location, base=base) if latest_location else None,
+                "locations": {
+                    str(v): display_path(loc, base=base) if loc else None
+                    for v, loc in bp["locations"].items()
+                },
+            }
+        )
+
+    serialized_dag_args = [
+        {
+            "name": template["name"],
+            "description": template["description"],
+            "is_default": template["is_default"],
+            "is_fallback": template["is_fallback"],
+            "directory": display_path(template["directory"], base=base)
+            if template["directory"]
+            else None,
+            "ambiguous": template["ambiguous"],
+            "location": display_path(template["location"], base=base)
+            if template["location"]
+            else None,
+        }
+        for template in dag_args_templates
+    ]
+
+    return {"blueprints": serialized_blueprints, "dag_args": serialized_dag_args}
+
+
 @cli.command("list")
 @click.option("--template-dir", default=None, help="Directory containing blueprint files")
 @click.option(
@@ -308,17 +610,28 @@ def show_vars(path: str, profile: str | None, unused: bool, root: str | None):
     default=True,
     help="Discover blueprints from installed packages via entry points.",
 )
-def list_blueprints(template_dir: str | None, entry_points: bool):
+@_output_format_options
+def list_blueprints(
+    template_dir: str | None,
+    entry_points: bool,
+    *,
+    output_format: str = "text",
+    as_json: bool = False,
+):
     """List available blueprints and DAG args templates."""
-    reg = _discover(template_dir, entry_points)
+    json_output = _use_json_output(output_format, as_json)
+    reg = _discover(template_dir, entry_points, json_output=json_output)
     blueprints = reg.list_blueprints()
     dag_args_templates = reg.list_dag_args()
+    base = Path(template_dir).resolve() if template_dir else Path.cwd()
+
+    if json_output:
+        _emit_json(_serialize_list_output(blueprints, dag_args_templates, base))
+        return
 
     if not blueprints and not dag_args_templates:
         console.print("[yellow]No blueprints or DAG args templates found.[/yellow]")
         return
-
-    base = Path(template_dir).resolve() if template_dir else Path.cwd()
 
     if dag_args_templates:
         _print_dag_args_table(dag_args_templates, base)
@@ -343,6 +656,21 @@ def list_blueprints(template_dir: str | None, entry_points: bool):
     console.print(table)
 
 
+def _build_example_step(
+    blueprint_name: str, version: int | None, info: dict[str, Any]
+) -> dict[str, object]:
+    """Construct an example step dictionary from blueprint parameter metadata."""
+    example_step: dict[str, object] = {"blueprint": blueprint_name}
+    if version:
+        example_step["version"] = version
+    for param_name, param_info in info["parameters"].items():
+        if param_info["required"]:
+            example_step[param_name] = f"<{param_info['type']}>"
+        elif param_info.get("default") is not None:
+            example_step[param_name] = param_info["default"]
+    return example_step
+
+
 @cli.command()
 @click.argument("blueprint_name")
 @click.option("--version", "-v", type=int, default=None, help="Specific version (default: latest)")
@@ -352,17 +680,50 @@ def list_blueprints(template_dir: str | None, entry_points: bool):
     default=True,
     help="Discover blueprints from installed packages via entry points.",
 )
+@_output_format_options
 def describe(
-    blueprint_name: str, version: int | None, template_dir: str | None, entry_points: bool
+    blueprint_name: str,
+    version: int | None,
+    template_dir: str | None,
+    entry_points: bool,
+    *,
+    output_format: str = "text",
+    as_json: bool = False,
 ):
     """Show blueprint parameters and documentation."""
+    json_output = _use_json_output(output_format, as_json)
     try:
-        info = get_blueprint_info(
-            blueprint_name, template_dir, version=version, discover_entry_points=entry_points
-        )
+        with _isolate_stdout(json_output):
+            info = get_blueprint_info(
+                blueprint_name, template_dir, version=version, discover_entry_points=entry_points
+            )
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        _emit_error(e, json_output=json_output)
         sys.exit(1)
+
+    example_step = _build_example_step(blueprint_name, version, info)
+
+    if json_output:
+        base = Path(template_dir).resolve() if template_dir else Path.cwd()
+        current_location = info["locations"].get(info["version"])
+        _emit_json(
+            {
+                "name": info["name"],
+                "class": info["class"],
+                "version": info["version"],
+                "versions": info["versions"],
+                "description": info["description"],
+                "location": display_path(current_location, base=base) if current_location else None,
+                "locations": {
+                    str(v): display_path(loc, base=base) if loc else None
+                    for v, loc in info["locations"].items()
+                },
+                "parameters": info["parameters"],
+                "schema": info["schema"],
+                "example": {"my_step": example_step},
+            }
+        )
+        return
 
     versions_str = ", ".join(str(v) for v in info["versions"])
     console.print(
@@ -395,15 +756,6 @@ def describe(
 
     console.print("\n[bold]Example YAML step:[/bold]")
 
-    example_step: dict[str, object] = {"blueprint": blueprint_name}
-    if version:
-        example_step["version"] = version
-    for param_name, param_info in info["parameters"].items():
-        if param_info["required"]:
-            example_step[param_name] = f"<{param_info['type']}>"
-        elif param_info.get("default") is not None:
-            example_step[param_name] = param_info["default"]
-
     yaml_syntax = Syntax(
         yaml.dump({"my_step": example_step}, default_flow_style=False, sort_keys=False),
         "yaml",
@@ -413,7 +765,11 @@ def describe(
 
 
 def _dag_args_template_or_exit(
-    bp_registry: BlueprintRegistry, name: str, template_dir: str | None
+    bp_registry: BlueprintRegistry,
+    name: str,
+    template_dir: str | None,
+    *,
+    json_output: bool = False,
 ) -> type[BlueprintDagArgs]:
     """Look up a named DAG args template, or resolve the one applying in a directory."""
     if not name:
@@ -421,17 +777,22 @@ def _dag_args_template_or_exit(
             bp_registry,
             Path(template_dir or "."),
             hint="Or name one with --dag-args NAME",
+            json_output=json_output,
         )
 
     try:
         return bp_registry.get_dag_args(name)
     except DagArgsNotFoundError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        _emit_error(e, json_output=json_output)
         sys.exit(1)
 
 
 def _resolve_dag_args_or_exit(
-    bp_registry: BlueprintRegistry, target_dir: Path, hint: str
+    bp_registry: BlueprintRegistry,
+    target_dir: Path,
+    hint: str,
+    *,
+    json_output: bool = False,
 ) -> type[BlueprintDagArgs]:
     """Resolve the template that applies in a directory, or explain the choice and exit.
 
@@ -439,22 +800,30 @@ def _resolve_dag_args_or_exit(
         bp_registry: An already-discovered registry.
         target_dir: Directory to resolve the template for.
         hint: What the calling command offers for narrowing the choice.
+        json_output: Emit error payload as JSON when True.
     """
     try:
         return bp_registry.resolve_dag_args(target_dir)
     except MultipleDagArgsError as e:
-        console.print(f"[red]Error:[/red] {e}\n  • {hint}")
+        _emit_error(e, json_output=json_output, hint=hint)
         sys.exit(1)
 
 
-def _discover(template_dir: str | None, entry_points: bool) -> BlueprintRegistry:
+def _discover(
+    template_dir: str | None,
+    entry_points: bool,
+    *,
+    json_output: bool = False,
+    json_fields: dict[str, Any] | None = None,
+) -> BlueprintRegistry:
     """Discover blueprints and templates, reporting discovery failures instead of raising."""
     from blueprint.loaders import get_registry
 
     try:
-        return get_registry(template_dir, discover_entry_points=entry_points)
+        with _isolate_stdout(json_output):
+            return get_registry(template_dir, discover_entry_points=entry_points)
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        _emit_error(e, json_output=json_output, json_fields=json_fields)
         sys.exit(1)
 
 
@@ -537,6 +906,27 @@ def _build_dag_yaml_schema(dag_args_schema: dict) -> dict:
     return schema
 
 
+def _write_schema(schema_data: dict[str, Any], output: str | None, *, json_output: bool) -> None:
+    """Write a schema to a file or stdout."""
+    json_str = _to_json(schema_data)
+
+    if output:
+        try:
+            Path(output).write_text(json_str)
+        except OSError as e:
+            _emit_error(e, json_output=json_output)
+            sys.exit(1)
+        if json_output:
+            _emit_json({"output": output})
+        else:
+            console.print(f"[green]Schema written to {output}[/green]")
+    elif not json_output and sys.stdout.isatty():
+        syntax = Syntax(json_str, "json", theme="monokai")
+        console.print(syntax)
+    else:
+        click.echo(json_str)
+
+
 @cli.command()
 @click.argument("blueprint_name", required=False, default=None)
 @click.option(
@@ -555,12 +945,16 @@ def _build_dag_yaml_schema(dag_args_schema: dict) -> dict:
     default=True,
     help="Discover blueprints from installed packages via entry points.",
 )
+@_output_format_options
 def schema(
     blueprint_name: str | None,
     dag_args: str | None,
     output: str | None,
     template_dir: str | None,
     entry_points: bool,
+    *,
+    output_format: str = "text",
+    as_json: bool = False,
 ):
     """Generate JSON Schema for a blueprint's configuration.
 
@@ -572,28 +966,35 @@ def schema(
     one DAG schema per template: pass --dag-args NAME for a specific one, or
     leave it bare for the template covering the template directory itself.
     """
+    json_output = _use_json_output(output_format, as_json)
+
     if dag_args is not None and blueprint_name:
-        console.print("[red]Error:[/red] Cannot use --dag-args with a blueprint name.")
+        _emit_error("Cannot use --dag-args with a blueprint name.", json_output=json_output)
         sys.exit(1)
 
     if dag_args is None and not blueprint_name:
-        console.print("[red]Error:[/red] Provide a blueprint name or use --dag-args.")
+        _emit_error("Provide a blueprint name or use --dag-args.", json_output=json_output)
         sys.exit(1)
 
-    reg = _discover(template_dir, entry_points)
+    reg = _discover(template_dir, entry_points, json_output=json_output)
 
     if dag_args is not None:
-        dag_args_cls = _dag_args_template_or_exit(reg, dag_args, template_dir)
-        schema_data = _build_dag_yaml_schema(dag_args_cls.get_schema())
+        dag_args_cls = _dag_args_template_or_exit(
+            reg, dag_args, template_dir, json_output=json_output
+        )
+        with _isolate_stdout(json_output):
+            raw_schema = dag_args_cls.get_schema()
+        schema_data = _build_dag_yaml_schema(raw_schema)
     else:
         assert blueprint_name is not None
         try:
-            versions_info = reg.get_all_versions_info(blueprint_name)
+            with _isolate_stdout(json_output):
+                versions_info = reg.get_all_versions_info(blueprint_name)
+                trigger_rule_values = _get_trigger_rule_values()
         except Exception as e:
-            console.print(f"[red]Error:[/red] {e}")
+            _emit_error(e, json_output=json_output)
             sys.exit(1)
 
-        trigger_rule_values = _get_trigger_rule_values()
         variants = [
             _build_version_schema(
                 blueprint_name,
@@ -616,16 +1017,7 @@ def schema(
                 "discriminator": {"propertyName": "version"},
             }
 
-    json_output = json.dumps(schema_data, indent=2)
-
-    if output:
-        Path(output).write_text(json_output)
-        console.print(f"[green]Schema written to {output}[/green]")
-    elif sys.stdout.isatty():
-        syntax = Syntax(json_output, "json", theme="monokai")
-        console.print(syntax)
-    else:
-        click.echo(json_output)
+    _write_schema(schema_data, output, json_output=json_output)
 
 
 def _select_blueprint(blueprints: list[dict[str, Any]]) -> dict[str, Any]:

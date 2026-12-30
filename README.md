@@ -899,7 +899,30 @@ blueprint schema --dag-args sandbox_dag_args > sandbox.dag.schema.json
 
 # Create new DAG interactively
 blueprint new
+
+# Machine-readable JSON output (--json or --output-format=json)
+blueprint list --json
+blueprint describe extract --output-format=json
+blueprint lint --json
+blueprint vars pipeline.dag.yaml --profile prod --json
+blueprint schema extract --json
 ```
+
+With JSON output, each command prints one JSON document to stdout:
+
+| Command | Top-level fields |
+| --- | --- |
+| `list` | `blueprints`, `dag_args` |
+| `describe` | `name`, `class`, `version`, `versions`, `description`, `location`, `locations`, `parameters`, `schema`, `example` |
+| `lint` | `valid`, `results`, `duplicate_dag_ids` |
+| `vars` | `file`, `profile`, `declared_profiles`, `variables`, and with `--unused`, `unused` |
+| `schema` | The JSON Schema, or `output` when you pass `-o` |
+
+If a command fails, it exits with code 1 and prints `error`. Most errors also have
+`error_type`. `lint` reports a failure in a DAG file as an entry in `results`.
+Usage errors, such as an unknown option, exit with code 2 and print text to stderr.
+JSON has no infinity or NaN, so those values become the strings `"Infinity"`,
+`"-Infinity"` and `"NaN"`.
 
 ## How is this different from DAG Factory?
 
